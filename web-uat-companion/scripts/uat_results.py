@@ -3,7 +3,7 @@
 summarise, build the HTML run report, and write results back into a copy of the workbook.
 
 Commands:
-  init      --scripts 001-016 [--viewports desktop,mobile] [--region AMEA] [--open-only] [--human-mode ask|skip] [--label TEXT]  -> RUN_ID
+  init      --scripts 001-016 [--viewports desktop,mobile] [--region AMEA] [--open-only] [--human-mode ask|skip] [--round R1|R2|R3] [--browser TEXT] [--label TEXT]  -> RUN_ID
             (UAT2 IDs: --scripts UAT2-024 or UAT2-001-02 or 001-063; --open-only skips scenarios already Passed
              for that region; scenarios not applicable to the region are recorded as not_applicable)
   plan      --run RUN_ID [--viewport desktop] [--script ID]   steps still to execute (JSON)
@@ -38,11 +38,11 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from uat_common import (die, expand_selection, find_workspace, load_config, load_json, now_iso,
-                        save_json, script_key, script_num, workbook_path)
+from uat_common import (die, expand_selection, find_workspace, id_prefix, load_config, load_json, now_iso,
+                        save_json, script_key, script_num, sources, step_key, workbook_path)
 
 STATUSES = ["pass", "fail", "blocked", "needs_human", "not_applicable"]
-XL_STATUS = {"pass": "Pass", "fail": "Fail", "blocked": "Blocked", "needs_human": "Not Run - Manual",
+XL_STATUS = {"pass": "Pass", "fail": "Fail", "blocked": "Blocked", "needs_human": "Needs human to support",
              "not_applicable": "N/A"}
 SEVERITIES = ["Critical", "High", "Medium", "Low"]
 
@@ -69,6 +69,8 @@ def applicable(script, viewport, cfg):
 
 
 def expected_for(step, viewport, cfg):
+    if viewport == "app":
+        return step["expected"].get("Desktop", ""), False
     grp = cfg["viewports"][viewport]["workbook_group"]
     exp = step["expected"].get(grp, "")
     if not exp and grp != "Desktop":
@@ -107,30 +109,49 @@ def cmd_init(ws, cfg, a):
     results = {}
     for sid in ids:
         s = idx[sid]
-        for v in vps:
+        app_only = s.get("platform") == "app"  # one manual entry on viewport "app", not one per web viewport
+        for v in (["app"] if app_only else vps):
             for st in s["steps"]:
                 exp, fb = expected_for(st, v, cfg)
                 r = {"script": sid, "step": st["step"], "viewport": v, "status": "pending",
                      "expected": exp, "expected_fallback_to_desktop": fb}
-                if not applicable(s, v, cfg):
+                human = st.get("human")
+                web_status = (s.get("regions", {}).get(region or "", {}).get("web_status") or "").strip()
+                if not app_only and not applicable(s, v, cfg):
                     r.update(status="not_applicable", actual="Not applicable to this platform per test plan",
                              confidence="high", recorded_at=now_iso())
+                elif s.get("released") is False:
+                    r.update(status="not_applicable", confidence="high", recorded_at=now_iso(),
+                             actual="Not released for this UAT cycle (scenario sheet release flag = No)")
                 elif region and not s.get("regions", {}).get(region, {}).get("applicable", True):
                     r.update(status="not_applicable", actual="Not applicable to %s per the scenario sheet" % region,
                              confidence="high", recorded_at=now_iso())
-                elif region and "not test" in (s.get("regions", {}).get(region, {}).get("web_status") or "").lower():
+                elif not app_only and region and ("not test" in web_status.lower()
+                                                  or web_status.lower() in cfg.get("out_of_scope_statuses", [])):
                     r.update(status="not_applicable", confidence="high", recorded_at=now_iso(),
-                             actual="Out of scope for %s: scenario sheet status is '%s'" % (
-                                 region, s["regions"][region]["web_status"]))
+                             actual="Out of scope for %s: scenario sheet status is '%s'" % (region, web_status))
+                elif id_prefix(sid) == "NTF" and not app_only and v != vps[0]:
+                    r.update(status="not_applicable", confidence="high", recorded_at=now_iso(),
+                             actual="Notifications are checked once per run (on %s) - the same message is sent whichever view the booking was made in" % vps[0])
+                elif st.get("skip"):
+                    r.update(status="not_applicable", confidence="high", recorded_at=now_iso(), actual="Skipped. " + st["skip"])
+                elif human and (app_only or (a.human_mode == "skip" and human["mode"] == "human")):
+                    r.update(status="needs_human", confidence="high", recorded_at=now_iso(),
+                             actual="%s: %s." % (human["label"], human["reason"]))
+                if human:
+                    r["human_reason"] = human["reason"]
                 results[key(sid, st["step"], v)] = r
-    run = {"run_id": run_id, "label": a.label or "", "region": region, "human_mode": a.human_mode, "skipped_already_passed": skipped_done, "created": now_iso(), "base_url": cfg["base_url"],
+    all_vps = vps + (["app"] if any(idx[i].get("platform") == "app" for i in ids) else [])
+    run = {"run_id": run_id, "label": a.label or "", "region": region, "human_mode": a.human_mode, "round": (a.round or "").upper() or None,
+           "browser": a.browser or None, "skipped_already_passed": skipped_done, "created": now_iso(), "base_url": cfg["base_url"],
            "environment": cfg.get("environment_name", ""), "viewports": vps, "scripts": ids,
            "tester": cfg.get("tester_name", "Claude"), "results": results, "finalized": None}
     save_json(d / "run.json", run)
     print(run_id)
-    print("Created %s: %d scripts x %d viewports, %d step results to fill (%d not applicable)." % (
-        d, len(ids), len(vps), sum(1 for r in results.values() if r["status"] == "pending"),
-        sum(1 for r in results.values() if r["status"] == "not_applicable")))
+    print("Created %s: %d scripts on %s, %d step results to fill (%d not applicable, %d already marked 'Needs human to support')." % (
+        d, len(ids), "/".join(all_vps), sum(1 for r in results.values() if r["status"] == "pending"),
+        sum(1 for r in results.values() if r["status"] == "not_applicable"),
+        sum(1 for r in results.values() if r["status"] == "needs_human")))
     if region:
         print("Region: %s%s" % (region, (" - skipped %d already-passed: %s" % (len(skipped_done), ", ".join(skipped_done))) if skipped_done else ""))
     print("Human steps: %s" % ("ASK - pause and prompt the tester, then continue the step" if a.human_mode == "ask"
@@ -142,13 +163,14 @@ def cmd_plan(ws, cfg, a):
     run = load_json(d / "run.json")
     idx = tests_index(ws)
     td = load_json(ws / "config" / "test_data.json", default={})
+    accepted = cfg.get("accepted_behaviours", [])
     td_rule = None
     region = run.get("region")
     if td.get("properties"):
         props = [p for p in td["properties"] if not region or p.get("region", region) == region] or td["properties"]
         cities = sorted({p["city"] for p in props})
         default = (td.get("by_region", {}).get(region, {}) or {}).get("default_destination") or td.get("default_destination", cities[0])
-        td_rule = ("ONLY use UAT properties from config/test_data.json%s: %s. Default destination: %s. "
+        td_rule = ("ONLY use the UAT site properties from config/test_data.json%s: %s. Default destination: %s. "
                    "Other destinations return 0 results by design - not a defect." % (
                        " for region %s" % region if region else "",
                        ", ".join("%s (%s)" % (p["city"], p["code"]) for p in props), default))
@@ -159,25 +181,36 @@ def cmd_plan(ws, cfg, a):
         for sid in run["scripts"]:
             if a.script and sid not in expand_selection(a.script, [sid]):
                 continue
-            s = idx[sid]
+            s = idx.get(sid)
+            if not s or s.get("platform") == "app":
+                continue
             pend = []
             for st in s["steps"]:
-                r = run["results"][key(sid, st["step"], v)]
-                if r["status"] == "pending":
+                r = run["results"].get(key(sid, st["step"], v), {})
+                if r.get("status") == "pending":
                     pend.append({"step": st["step"], "description": st["description"],
                                  "precondition": st["precondition"], "expected": r["expected"],
                                  "expected_is_desktop_fallback": r["expected_fallback_to_desktop"],
-                                 "hints": st["hints"], "ambiguous_words": st["ambiguous_expected"]})
+                                 "hints": st["hints"], "ambiguous_words": st["ambiguous_expected"],
+                                 **({"needs_human_to_support": st["human"]} if st.get("human") else {}),
+                                 **({"note": st["note"]} if st.get("note") else {})})
             if pend:
                 out.append({"viewport": v, "size": [cfg["viewports"][v]["width"], cfg["viewports"][v]["height"]],
                             "script": sid, "scenario": s["scenario"], "component": s["component"],
-                            "journey": s["journey"], "test_data_rule": td_rule, "pending_steps": pend})
+                            "journey": s["journey"], "test_data_rule": td_rule, "accepted_behaviours": accepted, "pending_steps": pend})
                 if s.get("regions"):
                     rs = s["regions"].get(region or "", {})
                     out[-1].update({"region": region, "user_story": s.get("user_story", ""),
                                     "precondition": s.get("precondition", ""), "login_state": s.get("login_state", ""),
                                     "polarity": s.get("polarity", ""), "current_status": rs.get("web_status", ""),
                                     "existing_jira": rs.get("web_evidence", "")})
+                extra = [h for k_, h in (td.get("scenario_hints") or {}).items() if sid == k_ or sid.startswith(k_ + "-")]
+                if extra:
+                    out[-1]["scenario_hints"] = extra
+                if id_prefix(sid) in ("UAT3", "NTF") and td.get("booking_rules"):
+                    out[-1]["booking_rules"] = td["booking_rules"]
+                if id_prefix(sid) == "NTF" and td.get("notification_mailbox"):
+                    out[-1]["notification_mailbox"] = td["notification_mailbox"]
                 if a.first:
                     print(json.dumps(out, indent=2, ensure_ascii=False))
                     return
@@ -253,7 +286,7 @@ def cmd_record(ws, cfg, a):
         if a.append:
             merged = dict(prev)
         else:  # re-recording replaces the earlier verdict entirely (no stale severity/defect fields)
-            merged = {kk: prev[kk] for kk in ("script", "step", "viewport", "expected", "expected_fallback_to_desktop") if kk in prev}
+            merged = {kk: prev[kk] for kk in ("script", "step", "viewport", "expected", "expected_fallback_to_desktop", "human_reason") if kk in prev}
             if prev.get("status") not in (None, "pending"):
                 merged["previous"] = {kk: prev.get(kk) for kk in ("status", "actual", "recorded_at")}
         merged.update({kk: vv for kk, vv in rec.items() if kk != "evidence"})
@@ -313,48 +346,82 @@ def defect_refs(ws, run_id):
 
 
 def export_uat2(ws, cfg, run, d, quiet=False):
-    """UAT2 workbook: no per-step result columns, so (1) set the run region's WEB Test Status / Test Evidence on the
-    scenario sheet and (2) add an 'Automated step results' sheet with one row per step and viewport."""
+    """No per-step result columns in these workbooks, so each source workbook that lists a script of this run gets a results
+    copy: (1) the run region's Test Status / Test Evidence on every tab where the scenario appears and (2) an 'Automated
+    step results' sheet with one row per step and viewport."""
+    idx = tests_index(ws)
+    out, orphans = [], {i for i in run["scripts"] if i not in idx}  # renamed/retired since the run: keep their step rows
+    for n, src in enumerate(sources(ws, cfg)):
+        key_ = src.get("key", "main")
+        if src.get("from") and run["created"][:10] < src["from"]:
+            continue  # run is older than this workbook
+        mine = {i for i in run["scripts"] if any(p["source"] == key_ for p in refs_of(idx.get(i, {}), cfg))}
+        if n == 0:
+            mine |= orphans
+        if mine:
+            out.append(export_source(ws, cfg, run, d, src, mine, idx, quiet))
+    if not out:
+        die("No source workbook lists the scripts of run %s" % run["run_id"])
+    return out
+
+
+def refs_of(s, cfg):
+    """Every scenario row of a script: [{source, sheet, row, region_columns}]."""
+    if s.get("plan_refs") is not None:
+        return s["plan_refs"]
+    return [{"source": "main", "sheet": s.get("plan_sheet"), "row": s["plan_row"], "region_columns": s.get("region_columns") or {}}] \
+        if s.get("plan_row") else []
+
+
+def export_source(ws, cfg, run, d, source, mine_ids, idx, quiet):
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
-    idx = tests_index(ws)
-    src = workbook_path(ws, cfg)
+    src = source["path"]
     dst = d / ("%s_RESULTS_%s.xlsx" % (src.stem, run["run_id"]))
     wb = openpyxl.load_workbook(src)
-    sc = wb[cfg["sheets"]["scenarios"]]
     refs = defect_refs(ws, run["run_id"])
     words = cfg.get("status_words", {})
     region = run.get("region") or cfg.get("default_region")
     rows, _ = summarise(run)
     per_script = {}
     for row in rows:
-        per_script.setdefault(row["script"], []).append(row["overall"])
+        if row["script"] in mine_ids:
+            per_script.setdefault(row["script"], []).append(row)
     updated = []
-    for sid, overalls in per_script.items():
-        s = idx.get(sid)
-        if not s or not s.get("plan_row") or not region:
-            continue
-        rc = (s.get("region_columns") or {}).get(region, {}).get("web", {})
-        if not rc.get("status"):
-            continue
-        if set(overalls) <= {"not_applicable", "pending"}:  # nothing executed - leave the human's status alone
+    for sid, srows in per_script.items():
+        s = idx.get(sid) or {}
+        overalls = [x["overall"] for x in srows]
+        if not region or set(overalls) <= {"not_applicable", "pending"}:  # nothing executed - leave the human's status alone
             continue
         mine = sorted({refs[k] for k, r in run["results"].items() if r["script"] == sid and k in refs})
+        ran = sum(x["pass"] + x["fail"] + x["blocked"] for x in srows)
         if "fail" in overalls:
             status = words.get("fail_with_defect", "Defect Raised") if mine else words.get("fail", "Failed")
         elif "blocked" in overalls:
             status = words.get("blocked", "Unable to test")
+        elif "needs_human" in overalls and not ran and "pending" not in overalls:
+            status = words.get("needs_human", "Needs human to support")
         elif "pending" in overalls or "needs_human" in overalls:
             status = words.get("in_progress", "Test In Progress")
         else:
             status = words.get("pass", "Passed")
-        sc.cell(s["plan_row"], rc["status"]).value = status
-        if rc.get("evidence"):
-            prev = str(sc.cell(s["plan_row"], rc["evidence"]).value or "").strip()
-            new = [m for m in mine if m not in prev]
-            if new:
-                sc.cell(s["plan_row"], rc["evidence"]).value = "\n".join(([prev] if prev else []) + new)
-        updated.append("%s=%s" % (sid, status))
+        for ref in refs_of(s, cfg):
+            if ref["source"] != source.get("key", "main"):
+                continue
+            rc = (ref["region_columns"] or {}).get(region, {}).get("app" if s.get("platform") == "app" else "web", {})
+            if not rc.get("status"):
+                continue
+            sc = wb[ref["sheet"]]
+            cell = sc.cell(ref["row"], rc["status"])
+            if status == words.get("needs_human") and str(cell.value or "").strip():
+                continue  # a tester already recorded a status - "needs human" adds nothing
+            cell.value = status
+            if rc.get("evidence"):
+                prev = str(sc.cell(ref["row"], rc["evidence"]).value or "").strip()
+                new = [m for m in mine if m not in prev]
+                if new:
+                    sc.cell(ref["row"], rc["evidence"]).value = "\n".join(([prev] if prev else []) + new)
+            updated.append("%s=%s" % (sid, status))
     name = "Automated step results"
     if name in wb.sheetnames:
         del wb[name]
@@ -367,17 +434,17 @@ def export_uat2(ws, cfg, run, d, quiet=False):
         c.fill = PatternFill("solid", fgColor="1D2433")
     today = date.today().strftime("%d %b %Y")
     order = sorted(run["results"].items(), key=lambda kv: (script_key(kv[1]["script"]),
-                   int(re.sub(r"\D", "", kv[1]["step"]) or 0), kv[1]["viewport"]))
+                   step_key(kv[1]["step"]), kv[1]["viewport"]))
     written = 0
     for k, r in order:
-        if r["status"] == "pending":
+        if r["status"] == "pending" or r["script"] not in mine_ids:
             continue
         s = idx.get(r["script"], {})
         st = next((x for x in s.get("steps", []) if x["step"] == r["step"]), {})
         sh.append([run["run_id"], region or "", r["script"], s.get("scenario", ""), r["step"], st.get("description", ""),
                    r.get("expected", ""), r["viewport"], XL_STATUS[r["status"]], r.get("actual", ""), refs.get(k, ""),
                    r.get("confidence", ""), ", ".join(Path(e).name for e in r.get("evidence", [])), run["tester"], today,
-                   r.get("notes", "")])
+                   "; ".join(x for x in (r.get("notes", ""), "Human support: " + r["human_reason"] if r.get("human_reason") else "") if x)])
         written += 1
     widths = [16, 8, 14, 40, 6, 50, 50, 9, 14, 60, 14, 10, 40, 22, 12, 40]
     for i, w in enumerate(widths, start=1):
@@ -512,7 +579,7 @@ summary{cursor:pointer;font-weight:600}img.ev{max-width:320px;border:1px solid v
         h.append("<p class='mute'>None.</p>")
     for r in issues:
         k = key(r["script"], r["step"], r["viewport"])
-        st = next((x for x in idx[r["script"]]["steps"] if x["step"] == r["step"]), {})
+        st = next((x for x in idx.get(r["script"], {}).get("steps", []) if x["step"] == r["step"]), {})
         ev = "".join("<a href='%s'><img class='ev' src='%s' alt='evidence'></a>" % (esc(e), esc(e))
                      if e.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")) else "<a href='%s'>%s</a> " % (esc(e), esc(e))
                      for e in r.get("evidence", []))
@@ -547,7 +614,8 @@ def cmd_finalize(ws, cfg, a):
     build_report(ws, cfg, run, d)
     x = cmd_export_xlsx(ws, cfg, a, quiet=True)
     print("Report:   %s" % (d / "report.html"))
-    print("Workbook: %s" % x)
+    for f in (x if isinstance(x, list) else [x]):
+        print("Workbook: %s" % f)
     print("Totals:   %s" % json.dumps(tot))
     if tot["pending"]:
         print("NOTE: %d steps still pending (not executed)." % tot["pending"])
@@ -568,6 +636,9 @@ def main():
     p.add_argument("--viewports", default="desktop,mobile"); p.add_argument("--label")
     p.add_argument("--region", help="AMEA | AUNZ | EUAM (UAT2 workbook); default from config")
     p.add_argument("--open-only", action="store_true", help="skip scenarios already Passed for the region")
+    p.add_argument("--round", choices=["R1", "R2", "R3", "r1", "r2", "r3"],
+                   help="UAT release round tested (R1/R2/R3) - shown in Jira environment details; derived from the scenario tab if omitted")
+    p.add_argument("--browser", help="browser + version used, e.g. 'Chrome 142.0.7444.60 (macOS)' - from navigator.userAgent")
     p.add_argument("--human-mode", choices=["ask", "skip"], required=True,
                    help="ask = pause and prompt the tester at each human step; skip = mark needs_human and continue")
     p = sub.add_parser("plan"); p.add_argument("--run", required=True); p.add_argument("--viewport")

@@ -1,54 +1,39 @@
-# Jira defect template (UAT)
+# Jira defect template (UAT, from 22 Nov 2026)
 
-Mirrors the team's existing Jira bug layout (e.g. PROJ-123 under epic PROJ-100).
-The first block is the team template, unchanged. The "Technical details" block is added
-below it for developers and can be removed in `uat.config.json` if not wanted.
+Project: PROJ · Issue type: Bug · Parent: PROJ-100 (UAT2) or PROJ-200 (UAT3, notifications) · Field "Tester region": AMEA | AUNZ | EUAM
+Labels: UAT-Cycle-2 | UAT-Cycle-3, auto-uat, claude-tester, <test case ID>, type-FE | type-CMS | type-Content
 
-**Summary:** `{prefix} - {title}`  e.g. `[Web] - Selected non-member rate does not update to the member rate after login`
-- `[Web]` desktop, `[Web Resp]` mobile/responsive, `[Web/Web Resp]` both.
-- Title = what is wrong, in user terms, max ~90 chars. No "Bug:", no step numbers.
+## Title
+`<platform tag(s)> <UAT test case ID> - <main description of the bug>`
+- `[Web]` website on desktop view · `[Web Res]` website in responsive mode · `[App]` mobile app
+- Example: `[Web] [Web Res] UAT2-001-03 - My Profile reset-password consent text has no link to the Privacy Policy`
 
-**Key details**
-- Project: PROJ · Issue type: Bug · Parent: PROJ-100
-- Tester region: AMEA
-- Priority: from severity (Critical→Highest, High→High, Medium→Medium, Low→Low)
-- Labels: UAT-Cycle-2, auto-uat, claude-tester
-
-**Description**
-
-```
-## UAT Cycle 2 Functional Defect
+## Description
+**Test Case (as per the UAT Excel file):** test case ID, test case title, journey / functionality, failing step, user story, pre-test criteria
 
 **Steps to Replicate the Issue:**
 1. ...
 2. ...
 
----
+**Actual Result:** description of what happened, followed by the attached screenshots
 
-**Actual Results:**
-<what happened>
+**Expected Result (from the test script):** expected-result text of the failing step
 
-**Expected Results:**
-<expected result from the test script>
+**Environment Details:**
+- Platform: [Web] Desktop 1440x900 / [Web Res] Mobile 390x844 / [App] + app version
+- Test environment URL and page URL
+- UAT round: UAT1 (R1) / UAT2 (R2) / UAT3 (R3)
+- Region
+- Credentials used: logged-in test account EMAIL (never a password), or "Not logged in"
+- Browser / app version
+- [App] only: cURL of the failing request
 
-**Attach the screenshot:**
-<screenshot(s) attached to the ticket>
-
----
-
-**Technical details (automated UAT)**
-- Test script: Test-Script-NNN step N - <scenario>
-- Environment: uat.example.com · Viewport: Desktop 1440x900 / Mobile 390x844 · Browser: Chrome
-- Page URL: ...
-- Test account tier: GOLD (never the password)
-- Console errors / failed network requests: ...
-- Severity: High · Detection confidence: high · Run: RUN-...
-```
+Technical details: defect type [FE] / [CMS] / [Content], severity, other occurrences, console and network errors.
 
 ## Severity rubric
-| Severity | Use when |
+| Severity | Meaning |
 |---|---|
-| Critical | Booking, payment, login or registration cannot be completed; data loss; wrong price charged; security/privacy exposure; site/page down |
-| High | Core journey works only with a workaround; wrong prices/rates/member benefits shown; key component missing/broken; JS error breaks a feature |
-| Medium | Non-core feature broken; wrong/missing validation message; layout broken but usable; wrong link target; translation missing |
+| Critical | Booking/payment/login/registration impossible; wrong amount charged; data or privacy exposure; page down |
+| High | Core journey needs a workaround; wrong price/rate/member benefit; key component missing; JS error breaks a feature |
+| Medium | Non-core feature broken; wrong/missing validation; layout broken but usable; wrong link; missing translation |
 | Low | Cosmetic: spacing, alignment, typo, minor visual inconsistency; console-only error with no visible impact |

@@ -13,7 +13,8 @@ UAT defect template for human approval, and exports passing scripts to Playwrigh
 
 ## Install (each tester)
 Requirements: Claude Code (desktop app or CLI), the **Claude in Chrome** extension connected, Python 3.9+ with
-`pip3 install --user openpyxl`. For Jira filing: the **Atlassian (Rovo)** connector authorised (`/mcp`).
+`pip3 install --user openpyxl`. For Jira filing: the test lead logs in once with `jira_client.py login`
+(API token kept in the macOS Keychain), or authorises the **Atlassian (Rovo)** connector (`/mcp`).
 
 ```
 /plugin marketplace add accessmandy1986/web-UAT-companion
