@@ -23,7 +23,7 @@ import re
 import sys
 from pathlib import Path
 
-from uat_common import die, find_workspace, load_config, load_json, now_iso, save_json, script_key, script_label, script_num
+from uat_common import die, find_workspace, id_prefix, step_key, uat_round, load_config, load_json, now_iso, save_json, script_key, script_label, script_num
 
 PRIORITY = {"Critical": "Highest", "High": "High", "Medium": "Medium", "Low": "Low"}
 VP_LABEL = {"desktop": "Desktop", "mobile": "Mobile (responsive)"}
@@ -56,9 +56,16 @@ def fingerprint(script, step, title):
     return hashlib.sha1(("%s|%s|%s" % (script, step, norm(title))).encode()).hexdigest()[:12]
 
 
+PLATFORM_TAG = {"desktop": "[Web]", "mobile": "[Web Res]", "app": "[App]"}
+
+
 def prefix_for(viewports, cfg):
-    p = [cfg["viewports"][v]["jira_prefix"].strip("[]") for v in sorted(set(viewports)) if v in cfg["viewports"]]
-    return "[%s]" % "/".join(p) if p else "[Web]"
+    """[Web] = website desktop view, [Web Res] = website responsive mode, [App] = mobile app.
+    A defect seen on several platforms gets every tag, e.g. '[Web] [Web Res]'."""
+    order = ["desktop", "mobile", "app"]
+    tags = [cfg.get("viewports", {}).get(v, {}).get("jira_prefix") or PLATFORM_TAG.get(v, "[Web]")
+            for v in sorted(set(viewports), key=lambda v: order.index(v) if v in order else 9)]
+    return " ".join(dict.fromkeys(tags)) or "[Web]"
 
 
 def derive_title(st_desc, actual):
@@ -67,41 +74,124 @@ def derive_title(st_desc, actual):
     return (a[:87] + "...") if len(a) > 90 else (a or "Step fails: " + st_desc[:70])
 
 
-def build_markdown(dfx, cfg):
+def _tests_index(ws):
+    try:
+        return {t["id"]: t for t in load_json(ws / "tests" / "tests.json")["scripts"]}
+    except Exception:
+        return {}
+
+
+def _accounts(ws):
+    return load_json(ws / "config" / "accounts.local.json", default={}).get("accounts", {})
+
+
+def account_key_of(dfx):
+    if dfx.get("account_key"):
+        return dfx["account_key"]
+    m = re.search(r"\(([a-z_]+)\)\s*$", dfx.get("account") or "")
+    return m.group(1) if m else (dfx.get("account") or None)
+
+
+def round_of(dfx, t, runs):
+    """UAT round as the test lead defines it: UAT1 = R1, UAT2 = R2, UAT3 (and notifications) = R3.
+    A reviewer's 'edit --round' wins, then the run's --round, then the test case ID."""
+    if dfx.get("round"):
+        return dfx["round"]
+    return next((r["round"] for r in runs if r.get("round")), None) or uat_round(dfx["script"])
+
+
+def jira_for(script, cfg):
+    """Jira settings for a test case: jira.by_prefix (UAT2, UAT3, NTF...) over the defaults."""
     j = cfg["jira"]
-    steps = dfx["repro_steps"]
+    o = (j.get("by_prefix") or {}).get(id_prefix(script), {})
+    cycle = o.get("cycle") or cfg.get("uat_cycle") or "UAT"
+    labels = [x for x in j.get("labels", []) if not x.lower().startswith("uat-cycle")]
+    return {"parent_epic": o.get("parent_epic") or j.get("parent_epic"), "cycle": cycle,
+            "heading": "%s Functional Defect" % cycle,
+            "labels": [o.get("cycle_label") or cycle.replace(" ", "-")] + labels}
+
+
+def environment_lines(ws, dfx, cfg, t=None):
+    runs = [load_json(ws / "runs" / rid / "run.json", default={}) for rid in sorted({o["run"] for o in dfx.get("occurrences", [])})]
+    if t is None:
+        ti = _tests_index(ws)
+        t = ti.get(dfx["script"]) or ti.get((cfg.get("id_aliases") or {}).get(dfx["script"], ""), {})
+    vps = dfx.get("viewports", [])
+    plat = []
+    for v in vps:
+        if v == "app":
+            plat.append("%s mobile app" % PLATFORM_TAG["app"])
+        elif v in cfg.get("viewports", {}):
+            vc = cfg["viewports"][v]
+            plat.append("%s %s %dx%d" % (prefix_for([v], cfg), VP_LABEL.get(v, v), vc["width"], vc["height"]))
+    key = account_key_of(dfx)
+    acc = _accounts(ws).get(key or "", {})
+    email = dfx.get("account_email") or acc.get("email") or ""
+    if key and email and not email.startswith("<"):
+        cred = "Logged in as %s (%s test account)" % (email, (acc.get("tier") or key).title())
+    elif key:
+        cred = "Logged in with the '%s' test account (email not on file)" % key
+    else:
+        cred = "Not logged in (guest)"
+    browser = dfx.get("browser") or next((r.get("browser") for r in runs if r.get("browser")), None)
+    lines = ["- Platform: %s" % (", ".join(plat) or "n/a"),
+             "- Test environment URL: %s" % cfg["base_url"],
+             "- Page URL: %s" % (dfx.get("url") or "n/a"),
+             "- UAT round: UAT%s (%s)" % (round_of(dfx, t, runs)[1:], round_of(dfx, t, runs)),
+             "- Region: %s" % (dfx.get("region") or "n/a"),
+             "- Credentials used: %s" % cred,
+             "- Browser / app version: %s" % (browser or dfx.get("app_version") or "Chrome desktop (version not recorded)")]
+    if "app" in vps or dfx.get("curl"):
+        lines += ["- App version: %s" % (dfx.get("app_version") or "not recorded"),
+                  "- cURL of the failing request:", "```", (dfx.get("curl") or "not captured")[:3000], "```"]
+    return lines
+
+
+def build_markdown(dfx, cfg, ws=None):
+    """Ticket body in the UAT team's template:
+    Test case (as per the Excel file) / Steps to Replicate / Actual Result (+ screenshots) / Expected Result /
+    Environment details, followed by technical details from the automated run."""
+    ws = ws or find_workspace(None)
+    ti = _tests_index(ws)
+    t = ti.get(dfx["script"]) or ti.get((cfg.get("id_aliases") or {}).get(dfx["script"], ""), {})
+    st = next((x for x in t.get("steps", []) if x["step"] == dfx["step"]), {})
     cat = dfx.get("category") or "FE"
-    lines = ["## %s" % j.get("description_heading", "UAT Functional Defect"), "",
-             "**Defect type:** [%s] %s%s" % (cat, CATEGORIES.get(cat, ""),
-                                             (" - %s" % dfx["category_reason"]) if dfx.get("category_reason") else ""), "",
-             "**Steps to Replicate the Issue:**", ""]
-    lines += ["%d. %s" % (i, s) for i, s in enumerate(steps, 1)]
-    lines += ["", "---", "", "**Actual Results:**", "", dfx["actual"], "",
-              "**Expected Results:**", "", dfx["expected"], "",
-              "**Attach the screenshot:**", ""]
-    lines += ["- %s" % n for n in dict.fromkeys(Path(e).name for e in dfx["evidence"])] or ["- (none captured)"]
+    shots = list(dict.fromkeys(Path(e).name for e in dfx["evidence"]))
+    lines = ["## %s" % jira_for(dfx["script"], cfg)["heading"], "",
+             "**Test Case (as per the UAT Excel file):**", "",
+             "- Test case ID: %s" % (cfg.get("id_aliases") or {}).get(dfx["script"], dfx["script"]),
+             "- Test case: %s" % (t.get("scenario") or dfx.get("scenario", "")),
+             "- Journey / functionality: %s / %s" % (t.get("journey") or dfx.get("journey", "") or "-", t.get("section") or dfx.get("component", "") or "-"),
+             "- Failing step: %s - %s" % (dfx["step"], st.get("description", "") or "-")]
+    if t.get("user_story"):
+        lines.append("- User story: %s" % t["user_story"])
+    if t.get("precondition"):
+        lines.append("- Pre-test criteria: %s" % t["precondition"].replace("\n", "; "))
+    lines += ["", "**Steps to Replicate the Issue:**", ""]
+    lines += ["%d. %s" % (i, x) for i, x in enumerate(dfx["repro_steps"], 1)]
+    lines += ["", "**Actual Result:**", "", dfx["actual"], "", "Screenshots of the actual result (attached):"]
+    lines += ["- [screenshot] %s" % n for n in shots] or ["- (none captured)"]
+    lines += ["", "**Expected Result (from the test script):**", "", dfx["expected"] or st.get("expected", {}).get("Desktop", "")]
+    lines += ["", "**Environment Details:**", ""] + environment_lines(ws, dfx, cfg, t)
     lines += ["", "---", "", "**Technical details (automated UAT)**", "",
-              "- Test script: %s step %s - %s" % (dfx["script"], dfx["step"], dfx["scenario"]),
-              "- Occurrences: %s" % (", ".join(sorted({"%s step %s (%s)" % tuple(o["result_key"].split("|"))
+              "- Defect type: [%s] %s%s" % (cat, CATEGORIES.get(cat, ""), (" - %s" % dfx["category_reason"]) if dfx.get("category_reason") else ""),
+              "- Severity: %s · Detection confidence: %s" % (dfx["severity"], dfx.get("confidence", "n/a")),
+              "- Also seen in: %s" % (", ".join(sorted({"%s step %s (%s)" % tuple(o["result_key"].split("|"))
                                                          for o in dfx["occurrences"]})) or "-"),
-              "- Environment: %s" % cfg["base_url"],
-              "- Affected: %s (Chrome)" % ", ".join("%s %dx%d" % (VP_LABEL.get(v, v), cfg["viewports"][v]["width"], cfg["viewports"][v]["height"])
-                                                   for v in dfx["viewports"] if v in cfg["viewports"]),
-              "- Page URL: %s" % (dfx.get("url") or "n/a")]
-    if dfx.get("account"):
-        lines.append("- Test account tier: %s" % dfx["account"])
+              "- Run(s): %s · Draft ID: %s" % (", ".join(sorted({o["run"] for o in dfx["occurrences"]})), dfx["id"])]
     if dfx.get("console_errors"):
         lines += ["- Console errors:", "```", "\n".join(dfx["console_errors"])[:2500], "```"]
     if dfx.get("network_failures"):
         lines += ["- Failed network requests:", "```", "\n".join(
             "%s %s -> %s" % (n.get("method", ""), n.get("url", ""), n.get("status", "")) for n in dfx["network_failures"])[:2500], "```"]
-    lines.append("- Severity: %s · Detection confidence: %s · Run(s): %s" % (
-        dfx["severity"], dfx.get("confidence", "n/a"), ", ".join(sorted({o["run"] for o in dfx["occurrences"]}))))
     return "\n".join(lines)
 
 
 def full_title(dfx, cfg):
-    return "%s [%s] - %s" % (prefix_for(dfx["viewports"], cfg), dfx.get("category") or "FE", dfx["title"])
+    """[Web] / [Web Res] / [App] + UAT test case ID + main description of the bug."""
+    cat = (" [%s]" % (dfx.get("category") or "FE")) if cfg["jira"].get("title_category_tag") else ""
+    sid = (cfg.get("id_aliases") or {}).get(dfx["script"], dfx["script"])  # current workbook ID
+    return "%s%s %s - %s" % (prefix_for(dfx["viewports"], cfg), cat, sid, dfx["title"])
 
 
 def account_label(ws, key):
@@ -133,18 +223,27 @@ def cmd_draft(ws, cfg, a):
         gk = ("title", "", norm(title)) if r.get("defect_title") else (r["script"], r["step"], norm(title))
         groups.setdefault(gk, []).append((r, title))
     for gk in groups:  # most-severe / first occurrence first, so it supplies repro steps and severity
-        groups[gk].sort(key=lambda it: (script_key(it[0]["script"]), int(re.sub(r"\D", "", it[0]["step"]) or 0), it[0]["viewport"]))
-    created, updated = [], []
+        groups[gk].sort(key=lambda it: (script_key(it[0]["script"]), step_key(it[0]["step"]), it[0]["viewport"]))
+    created, updated, suppressed = [], [], []
     for gk, items in sorted(groups.items(), key=lambda x: (script_key(x[1][0][0]["script"]), x[1][0][0]["step"])):
         r0, title = items[0]
         sid, step = r0["script"], r0["step"]
-        s = tests[sid]
+        s = tests.get(sid) or tests.get((cfg.get("id_aliases") or {}).get(sid, "")) or {
+            "scenario": sid, "journey": "", "component": "", "steps": []}  # test renamed/removed since the run
         fp = fingerprint("title", "", title) if gk[0] == "title" else fingerprint(sid, step, title)
-        existing = next((d for d in reg["defects"].values() if d["status"] != "rejected"
-                         and (d["fingerprint"] == fp or (gk[0] == "title" and norm(d["title"]) == norm(title)))), None)
+        matches = [d for d in reg["defects"].values()
+                   if d["fingerprint"] == fp or (gk[0] == "title" and norm(d["title"]) == norm(title))]
+        existing = next((d for d in matches if d["status"] != "rejected"), None)
+        rejected = next((d for d in matches if d["status"] == "rejected"), None)
         occ = [{"run": a.run, "result_key": "%s|%s|%s" % (r["script"], r["step"], r["viewport"]), "viewport": r["viewport"],
                 "seen": r.get("recorded_at")} for r, _ in items]
         evidence = list(dict.fromkeys("runs/%s/%s" % (a.run, e) for r, _ in items for e in r.get("evidence", [])))
+        if not existing and rejected:  # same issue was rejected (e.g. expected behaviour): log it, no new draft
+            known = {o["result_key"] + o["run"] for o in rejected["occurrences"]}
+            rejected["occurrences"] += [o for o in occ if o["result_key"] + o["run"] not in known]
+            rejected["last_seen"] = now_iso()
+            suppressed.append(rejected["id"])
+            continue
         if existing:
             known = {o["result_key"] + o["run"] for o in existing["occurrences"]}
             existing["occurrences"] += [o for o in occ if o["result_key"] + o["run"] not in known]
@@ -173,7 +272,9 @@ def cmd_draft(ws, cfg, a):
             "confidence": min((r.get("confidence", "high") for r, _ in items), key=["low", "medium", "high"].index),
             "viewports": sorted({r["viewport"] for r, _ in items}),
             "repro_steps": repro, "actual": r0.get("actual", ""), "expected": r0.get("expected", ""),
-            "url": r0.get("url", ""), "account": account_label(ws, r0.get("account")),
+            "url": r0.get("url", ""), "account": account_label(ws, r0.get("account")), "account_key": r0.get("account"),
+            "browser": r0.get("browser"), "app_version": r0.get("app_version"), "curl": r0.get("curl"),
+            "round": run.get("round"),
             "console_errors": sorted({e for r, _ in items for e in r.get("console_errors", [])}),
             "network_failures": [n for r, _ in items for n in r.get("network_failures", [])][:20],
             "evidence": evidence, "occurrences": occ, "jira_key": None, "region": region,
@@ -184,6 +285,8 @@ def cmd_draft(ws, cfg, a):
     print("Drafted %d new defect(s): %s" % (len(created), ", ".join(created) or "-"))
     if updated:
         print("Matched %d existing defect(s) (duplicates / still reproducing): %s" % (len(updated), ", ".join(updated)))
+    if suppressed:
+        print("Not drafted - matches rejected defect(s), e.g. expected behaviour: %s" % ", ".join(sorted(set(suppressed))))
     print("Review page: %s" % (ws / "defects" / a.run / "review.html"))
 
 
@@ -199,7 +302,7 @@ def write_run_outputs(ws, cfg, run_id, reg):
             if vp in cfg["viewports"]:
                 cfg["viewports"][vp]["width"], cfg["viewports"][vp]["height"] = int(wh[0]), int(wh[1])
     for d in mine:
-        (out / ("%s.md" % d["id"])).write_text("# %s\n\n%s\n" % (full_title(d, cfg), build_markdown(d, cfg)), encoding="utf-8")
+        (out / ("%s.md" % d["id"])).write_text("# %s\n\n%s\n" % (full_title(d, cfg), build_markdown(d, cfg, ws)), encoding="utf-8")
     write_review(ws, cfg, run_id, mine, out)
 
 
@@ -227,7 +330,7 @@ def write_review(ws, cfg, run_id, defects, out):
             id=e(d["id"]), chk="checked" if d["status"] == "approved" else "", dis="disabled" if d["status"] in ("filed", "rejected") else "",
             sc=sevc[d["severity"]], sev=e(d["severity"]), badge=e(badge), cat=e(d.get("category") or "FE"), title=e(full_title(d, cfg)), warn=warn,
             script=e(d["script"]), step=e(d["step"]), journey=e(d["journey"]), component=e(d["component"]),
-            md=e(build_markdown(d, cfg)), imgs=imgs))
+            md=e(build_markdown(d, cfg, ws)), imgs=imgs))
     page = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Defect Review %(run)s</title><style>
 :root{--bg:#f7f7f5;--card:#fff;--ink:#1d2433;--mute:#5d6676;--line:#e3e3df;--accent:#7a1f2b;--warnbg:#fff4e5}
@@ -253,7 +356,7 @@ const box=[...document.querySelectorAll('.pick')],cmd=document.getElementById('c
 function upd(){const ids=box.filter(b=>b.checked&&!b.disabled).map(b=>b.value);cmd.textContent=ids.length?('Approve defects '+ids.join(' ')+' and file them in Jira'):'Tick at least one defect';}
 box.forEach(b=>b.addEventListener('change',upd));upd();
 document.getElementById('copy').onclick=async()=>{try{await navigator.clipboard.writeText(cmd.textContent);document.getElementById('copy').textContent='Copied';}catch(e){}};
-</script></body></html>""" % dict(run=e(run_id), proj=e(cfg["jira"]["project_key"]), parent=e(cfg["jira"].get("parent_epic") or "-"),
+</script></body></html>""" % dict(run=e(run_id), proj=e(cfg["jira"]["project_key"]), parent=e(", ".join(sorted({jira_for(d["script"], cfg)["parent_epic"] or "-" for d in defects})) or "-"),
                                     cards="\n".join(cards) or "<p>No failed steps in this run.</p>")
     (out / "review.html").write_text(page, encoding="utf-8")
 
@@ -304,6 +407,8 @@ def cmd_edit(ws, cfg, a):
         if not c:
             die("category must be one of %s" % list(CATEGORIES))
         d["category"], d["category_reason"] = c, a.category_reason or "Set by reviewer"
+    if getattr(a, "round", None):
+        d["round"] = a.round
     save_json(reg_path(ws), reg)
     refresh_outputs(ws, cfg, reg, [d])
     print("Updated %s" % d["id"])
@@ -323,7 +428,7 @@ def cmd_list(ws, cfg, a):
 def cmd_show(ws, cfg, a):
     d = get(load_reg(ws), a.id)
     print("# " + full_title(d, cfg) + "\n")
-    print(build_markdown(d, cfg))
+    print(build_markdown(d, cfg, ws))
 
 
 def cmd_payload(ws, cfg, a):
@@ -332,9 +437,9 @@ def cmd_payload(ws, cfg, a):
         die("%s is '%s' - only approved defects can be filed (use approve first)" % (d["id"], d["status"]))
     j = cfg["jira"]
     payload = {
-        "project_key": j["project_key"], "issue_type": j.get("issue_type", "Bug"), "parent": j.get("parent_epic"),
+        "project_key": j["project_key"], "issue_type": j.get("issue_type", "Bug"), "parent": jira_for(d["script"], cfg)["parent_epic"],
         "summary": full_title(d, cfg), "description_markdown": build_markdown(d, cfg),
-        "priority": d["priority"], "labels": j.get("labels", []) + [script_label(d["script"])],
+        "priority": d["priority"], "labels": jira_for(d["script"], cfg)["labels"] + [script_label(d["script"])],
         "custom_fields_by_name": {j["tester_region_field"]["name"]: d.get("region") or j["tester_region_field"]["value"]} if j.get("tester_region_field") else {},
         "attachments": [str((ws / p).resolve()) for p in d["evidence"]],
         "defect_id": d["id"],
@@ -369,6 +474,8 @@ def md_to_jira(md):
             line = "----"
         elif re.match(r"^\d+\.\s", line):
             line = re.sub(r"^\d+\.\s", "# ", line)
+        elif line.startswith("- [screenshot] "):
+            line = "!%s|thumbnail!" % line[len("- [screenshot] "):]
         elif line.startswith("- "):
             line = "* " + line[2:]
         line = re.sub(r"\*\*(.+?)\*\*", r"*\1*", line)
@@ -386,9 +493,9 @@ def cmd_csv(ws, cfg, a):
         w.writerow(["Summary", "Issue Type", "Priority", "Description", "Labels", "Labels", "Labels", "Labels", "Parent",
                     j["tester_region_field"]["name"], "UAT Defect ID"])
         for d in ds:
-            labels = (j.get("labels", []) + [d["script"]] + ["", "", "", ""])[:4]
-            w.writerow([full_title(d, cfg), j.get("issue_type", "Bug"), d["priority"], md_to_jira(build_markdown(d, cfg)), *labels,
-                        j.get("parent_epic", ""), d.get("region") or j["tester_region_field"]["value"], d["id"]])
+            labels = (jira_for(d["script"], cfg)["labels"] + [d["script"]] + ["", "", "", ""])[:4]
+            w.writerow([full_title(d, cfg), j.get("issue_type", "Bug"), d["priority"], md_to_jira(build_markdown(d, cfg, ws)), *labels,
+                        jira_for(d["script"], cfg)["parent_epic"] or "", d.get("region") or j["tester_region_field"]["value"], d["id"]])
     print("Wrote %d approved defect(s) to %s (attach screenshots manually after import)" % (len(ds), out))
 
 
@@ -402,6 +509,7 @@ def main():
     p = sub.add_parser("approve"); p.add_argument("ids", nargs="+")
     p = sub.add_parser("reject"); p.add_argument("ids", nargs="+"); p.add_argument("--reason", required=True)
     p = sub.add_parser("edit"); p.add_argument("id"); p.add_argument("--title"); p.add_argument("--severity")
+    p.add_argument("--round", choices=["R1", "R2", "R3"], help="UAT release round shown in Environment details")
     p.add_argument("--steps-file"); p.add_argument("--actual")
     p.add_argument("--category", help="FE | CMS | Content"); p.add_argument("--category-reason")
     p = sub.add_parser("jira-payload"); p.add_argument("id"); p.add_argument("--force", action="store_true")

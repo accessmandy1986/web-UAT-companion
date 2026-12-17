@@ -18,6 +18,9 @@
     "parent_epic": "PROJ-100",
     "tester_region_field": {"name": "Tester region", "value": "AMEA"},
     "labels": ["UAT-Cycle-2", "auto-uat", "claude-tester"],
+    "base_url": "https://your-company.atlassian.net",
+    "user_journey_field": {"name": "User Journey", "id": "", "map": {}},
+    "platform_field": {"name": "Platform", "id": "", "map": {"desktop": "Desktop Web", "mobile": "Mobile Web", "app": ["App - iOS", "App - Android"]}},
     "description_heading": "UAT Cycle 2 Functional Defect",
     "require_human_approval": true
   },

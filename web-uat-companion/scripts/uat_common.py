@@ -78,15 +78,57 @@ def clean(v):
     return re.sub(r"[ \t]+", " ", s)
 
 
+# Test case IDs: UAT1-006-01, UAT2-024, UAT3-012-02, NTF-03-06 (notifications), and the pilot's Test-Script-009.
+CASE_ID = re.compile(r"^(?:UAT\d+|NTF)-\d+(?:-\d+){0,2}$", re.I)
+_PREFIX = re.compile(r"^(UAT\d+|NTF)-", re.I)
+
+
+def id_prefix(script_id):
+    """'UAT3-012-02' -> 'UAT3', 'NTF-01-01' -> 'NTF', pilot scripts -> ''."""
+    m = _PREFIX.match(script_id or "")
+    return m.group(1).upper() if m else ""
+
+
 def script_num(script_id):
-    """First number in the ID: Test-Script-009 -> 9, UAT2-001-02 -> 1."""
-    m = re.search(r"(\d+)", re.sub(r"^UAT2-", "", script_id or "", flags=re.I))
+    """Test case number after the prefix: Test-Script-009 -> 9, UAT2-001-02 -> 1, NTF-03-06 -> 3."""
+    m = re.search(r"(\d+)", _PREFIX.sub("", script_id or ""))
     return int(m.group(1)) if m else -1
 
 
 def script_key(script_id):
-    """Sort key covering sub-IDs: UAT2-001-02 -> (1, 2); Test-Script-009 -> (9,)."""
-    return tuple(int(x) for x in re.findall(r"\d+", re.sub(r"^UAT2-", "", script_id or "", flags=re.I))) or (-1,)
+    """Sort key: pilot, UAT1, UAT2, UAT3, then NTF; inside a prefix by number and sub-number."""
+    pre = id_prefix(script_id)
+    rank = 99 if pre == "NTF" else int(pre[3:]) if pre else 0
+    return (rank,) + (tuple(int(x) for x in re.findall(r"\d+", _PREFIX.sub("", script_id or ""))) or (-1,))
+
+
+def step_key(step):
+    """Sort key for step numbers, including '2a'."""
+    m = re.match(r"\D*(\d+)(.*)", str(step or ""))
+    return (int(m.group(1)), m.group(2)) if m else (9999, str(step))
+
+
+def uat_round(script_id):
+    """UAT round as the test lead defines it: UAT1 = R1, UAT2 = R2, UAT3 and its notifications (NTF) = R3.
+    The pilot scripts (Test-Script-nnn) were part of UAT Cycle 2."""
+    pre = id_prefix(script_id)
+    return "R3" if pre == "NTF" else ("R" + pre[3:]) if pre else "R2"
+
+
+def sources(ws, cfg):
+    """Workbooks the scripts come from, oldest first. Config 'sources' = [{key, workbook, scenarios, scripts,
+    app_scripts, id_aliases, from}]; without it, the single source_workbook/sheets setting is used."""
+    out = []
+    for src in cfg.get("sources") or [{"key": "main", "workbook": cfg["source_workbook"],
+                                       "scenarios": cfg["sheets"].get("scenarios"), "scripts": cfg["sheets"]["scripts"],
+                                       "id_aliases": cfg.get("id_aliases")}]:
+        src = dict(src)
+        for k in ("scenarios", "scripts", "app_scripts"):
+            v = src.get(k) or []
+            src[k] = [v] if isinstance(v, str) else list(v)
+        src["path"] = workbook_path(ws, {"source_workbook": src["workbook"]})
+        out.append(src)
+    return out
 
 
 def script_label(script_id):
@@ -99,7 +141,9 @@ def script_label(script_id):
 def expand_selection(sel, all_ids):
     """Select IDs present in all_ids (order preserved).
     '001-016,020'      -> by test-case number (Test-Script-001..016, or UAT2-001-* .. UAT2-016-*)
+                          (plain numbers never select UAT1/UAT3/NTF - name those with their prefix)
     'UAT2-001-02'      -> that exact sub test case;  'UAT2-024' -> every sub ID of UAT2-024
+    'UAT3' or 'NTF'    -> every script with that prefix
     'all'              -> everything"""
     if not sel or sel.strip().lower() == "all":
         return list(all_ids)
@@ -107,7 +151,7 @@ def expand_selection(sel, all_ids):
     for part in re.split(r"[,\s]+", sel.strip()):
         if not part:
             continue
-        if re.match(r"^UAT2-\d+(-\d+)?$", part, re.I):
+        if CASE_ID.match(part) or re.match(r"^(UAT\d+|NTF)$", part, re.I):
             exact.add(part.upper())
             continue
         m = re.match(r"^(?:Test-Script-)?(\d+)\s*(?:-|\.\.)\s*(?:Test-Script-)?(\d+)$", part, re.I)
@@ -122,5 +166,5 @@ def expand_selection(sel, all_ids):
 
     def hit(i):
         u = i.upper()
-        return (script_num(i) in wanted or u in exact or any(u.startswith(e + "-") for e in exact))
+        return ((id_prefix(i) in ("", "UAT2") and script_num(i) in wanted) or u in exact or any(u.startswith(e + "-") for e in exact))
     return [i for i in all_ids if hit(i)]
